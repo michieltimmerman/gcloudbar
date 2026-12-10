@@ -40,7 +40,7 @@ struct Overrides {
 
 struct Arguments {
     enum Command: Equatable {
-        case run, help, version, status
+        case run, help, version, status, notifications
         case compat(sdk: String?)
         /// `GcloudBar <url>`, as gcloud invokes it through $BROWSER.
         case openURL(String)
@@ -73,13 +73,14 @@ struct Arguments {
         }
         return """
         Usage: GcloudBar [options]
-               GcloudBar --status | --compat [SDK_DIR] | --version | --help
+               GcloudBar --status | --notifications | --compat [SDK_DIR] | --version | --help
 
         Settings for this run (they win over the Settings window and are not saved):
         \(lines.joined(separator: "\n"))
 
         Commands:
           --status            what GcloudBar sees: gcloud, Python, last login (offline)
+          --notifications     whether macOS lets this copy of GcloudBar notify you
           --compat [SDK_DIR]  check a gcloud install for what GcloudBar relies on
           --version           print the version
           --help              this text
@@ -119,6 +120,7 @@ struct Arguments {
             case "--help", "-h": a.command = .help
             case "--version": a.command = .version
             case "--status": a.command = .status
+            case "--notifications": a.command = .notifications
             case "--compat":
                 let sdk = inline ?? (rest.first.flatMap { $0.hasPrefix("--") ? nil : $0 })
                 if inline == nil, sdk != nil { rest.removeFirst() }

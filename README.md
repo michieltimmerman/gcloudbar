@@ -129,6 +129,7 @@ open -a GcloudBar --args --warn-ahead 20 --check-every off --login-browser defau
 
 Commands that print something and exit:
 - `--status`: what GcloudBar sees, offline;
+- `--notifications`: whether macOS lets this copy of GcloudBar notify you;
 - `--compat [SDK_DIR]`: the compatibility check;
 - `--version` and `--help`.
 
@@ -172,6 +173,13 @@ notification runs `gcloud auth login --force <account> --no-activate`:
 - A login that fails or that nobody approves says so; click it to try again.
 
 **Log in now** in the menu does the same as clicking a notification.
+
+**No banners?** macOS asks once whether GcloudBar may notify you, in a banner
+that is easy to miss. While notifications are off for GcloudBar it posts
+nothing, and its menu shows **Notifications are off for GcloudBar — open System
+Settings…**, which takes you to the switch (**Allow notifications**). It notices
+the change within half a minute, without a restart.
+`GcloudBar --notifications` prints what macOS has on record.
 
 **Lapse detection on use.** Every gcloud run writes a log under
 `<gcloud config dir>/logs/`, naming its command. GcloudBar watches that folder,
@@ -292,6 +300,7 @@ Environment only (development and tests):
 |---|---|
 | `GCLOUDBAR_STATE` | state file location |
 | `GCLOUDBAR_DEBUG=1` | log decisions to stderr |
+| `GCLOUDBAR_TEST_NOTIFICATIONS=off\|refused\|native` | stand in for macOS's answer about notifications |
 | `GCLOUDBAR_BUNDLE_ID`, `CODESIGN_IDENTITY`, `VERSION`, `UNIVERSAL=1`, `SHARED=1` | build-time: bundle id, signing identity, version, universal binary; `SHARED=1` (dist, releases) refuses any identity but a Developer ID or ad-hoc |
 
 ## Development and tests
@@ -314,6 +323,7 @@ tests/real-smoke.sh [service-account]
   - Python discovery, and recovery when the Python disappears mid-run;
   - account switching, no checks during a login, quitting stopping a login;
   - the Chrome hand-off and the Settings window;
+  - notifications switched off in System Settings;
   - the `--scopes` fallback and a reworded lapse error;
   - command-line arguments, and the compatibility check (CLI and at launch);
   - the agent impersonation guarantees above.

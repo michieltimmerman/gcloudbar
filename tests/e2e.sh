@@ -97,6 +97,7 @@ run_app() {
         GCLOUDBAR_NO_BANNERS=1 GCLOUDBAR_DEBUG=1 GCLOUDBAR_TEST_INBOX="$T/inbox" FAKE_DIR="$T" \
         GCLOUDBAR_LOGIN_BROWSER="${LOGIN_BROWSER:-$PRESENT_BROWSER}" GCLOUDBAR_OPEN_DRY_RUN=1 \
         GCLOUDBAR_UPDATE_URL="${UPDATE_URL:-file://$T/no-such-release.json}" \
+        GCLOUDBAR_TEST_NOTIFICATIONS="${NOTIFICATIONS:-}" \
         "$APP_BIN" "$@"
 }
 # The login-browser logic needs an app that is installed everywhere; Safari is.
@@ -500,6 +501,25 @@ echo "other@example.com" > "$T/account"
 echo check > "$T/inbox"
 eventually 8 "after switching, the new account's login counts" test_last_login_is "$OTHER_PLANTED"
 expect "  … for the new account" test "$(st account)" = "other@example.com"
+stop
+
+scenario "notifications off in System Settings: the menu says so and offers the way there" '{}'
+plant_login 30
+NOTIFICATIONS=off start
+eventually 8 "first probe" logged "probe: valid"
+expect "macOS's no is noticed" logged "notifications: off for GcloudBar in System Settings"
+expect "  … and shown in the menu" logged "menu note: .*Notifications are off for GcloudBar"
+echo "notification settings" > "$T/inbox"
+eventually 3 "the menu item opens GcloudBar's page in System Settings" \
+    logged "open x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+stop
+
+scenario "notifications allowed: no note in the menu" '{}'
+plant_login 30
+NOTIFICATIONS=native start
+eventually 8 "first probe" logged "probe: valid"
+expect "the native route is used" logged "notifications: UNUserNotificationCenter"
+expect "  … with nothing to say in the menu" logged "menu note: none"
 stop
 
 scenario "quitting the app stops an open login" '{}'

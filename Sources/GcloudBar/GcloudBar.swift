@@ -27,10 +27,12 @@
 // no configuration is rewritten, and it never uses --update-adc (which replaces an
 // impersonated ADC with plain user credentials).
 //
-// Notifications use UNUserNotificationCenter when macOS allows it, which depends on
-// where the app lives rather than its signature (an app under /private/tmp is
-// refused, ad-hoc or not), else the deprecated NSUserNotificationCenter, which has
-// no such gate.
+// Notifications use UNUserNotificationCenter. When they are off for GcloudBar in
+// System Settings nothing is posted and the menu says so. When macOS refuses the
+// app that route (it depends on where the app lives rather than its signature: an
+// app under /private/tmp is refused, ad-hoc or not), the fallback is the
+// deprecated NSUserNotificationCenter up to macOS 26 and osascript from macOS 27,
+// which denies the deprecated center to a process that has used the new one.
 import AppKit
 import ServiceManagement
 import SwiftUI
@@ -383,59 +385,177 @@ enum NoteAction: String {
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
 
-    private var useNative = false
-    /// The user turned GcloudBar's notifications down in the native prompt: respect
-    /// that rather than reaching them through the deprecated center instead.
-    private var declined = false
+    /// How a notification leaves the app.
+    enum Route: Equatable {
+        /// macOS hasn't answered yet (its permission prompt may be showing).
+        case pending
+        case native
+        /// Off for GcloudBar in System Settings: the prompt was answered with no, or
+        /// went unanswered. Respected — nothing is posted through another route —
+        /// but the menu says so, as a silent GcloudBar defeats its purpose.
+        case off
+        /// macOS refuses this copy the native route (seen for an app under
+        /// /private/tmp, whatever its signature), with its reason.
+        case refused(String)
+        /// A bare binary (`swift run`): no bundle for either center.
+        case script
+    }
+
+    private(set) var route = Route.pending {
+        didSet { if route != oldValue { onChange?(route) } }
+    }
+    /// Called on the main thread when the route changes (the menu's note).
+    var onChange: ((Route) -> Void)?
+    /// Posted before macOS answered; delivered once it has, the newest per group.
+    private var held: [(title: String, body: String, group: String, action: NoteAction?)] = []
     /// Test hook: the inbox's "click" performs the last notification's action.
     private(set) var lastAction: NoteAction?
 
+    private var banners: Bool { appEnv["GCLOUDBAR_NO_BANNERS"] != "1" }
+    /// Test hook: GCLOUDBAR_TEST_NOTIFICATIONS=off|refused|native stands in for
+    /// macOS's answer, which a test can't set.
+    private let forced: Route? = {
+        switch appEnv["GCLOUDBAR_TEST_NOTIFICATIONS"] {
+        case "off": return .off
+        case "refused": return .refused("test")
+        case "native": return .native
+        default: return nil
+        }
+    }()
+
+    /// macOS 27 denies NSUserNotificationCenter to a process that has talked to
+    /// UNUserNotificationCenter ("You can't mix modern clients with legacy
+    /// clients" in usernoted's log), and asking for authorization is such talk.
+    private var legacyUsable: Bool {
+        if #available(macOS 27, *) { return false }
+        return true
+    }
+
     func requestAuthorization() {
-        guard Bundle.main.bundleIdentifier != nil else {
-            debug("notifications: osascript (no app bundle)")
+        if let forced {
+            settle(forced)
             return
         }
-        guard appEnv["GCLOUDBAR_NO_BANNERS"] != "1" else { return }
+        guard Bundle.main.bundleIdentifier != nil else {
+            debug("notifications: osascript (no app bundle)")
+            route = .script
+            return
+        }
+        guard banners else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
-            // An error means macOS refuses the app this route (seen for an app
-            // under /private/tmp, whatever its signature); no error and no grant
-            // means the user said no.
-            let declined = !granted && error == nil
-            debug(granted ? "notifications: UNUserNotificationCenter"
-                : declined ? "notifications: declined by the user"
-                : "notifications: NSUserNotificationCenter (native refused: "
-                    + "\(error.map { String(describing: $0) } ?? ""))")
-            DispatchQueue.main.async {
-                self.useNative = granted
-                self.declined = declined
+            let why = error.map(Self.describe)
+            // The grant alone can't tell "off in System Settings" from "macOS
+            // refuses this copy": both come back without a grant, and both can
+            // carry an error. The settings can.
+            center.getNotificationSettings { settings in
+                let status = settings.authorizationStatus
+                DispatchQueue.main.async { self.settle(Self.route(granted: granted, status: status, why: why)) }
             }
         }
+    }
+
+    /// Ask again: System Settings may have been changed since (every tick).
+    func refresh() {
+        guard banners, forced == nil, route != .pending, route != .script else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            DispatchQueue.main.async {
+                switch (status, self.route) {
+                case (.authorized, _), (.provisional, _): self.settle(.native)
+                case (.denied, _): self.settle(.off)
+                default: break
+                }
+            }
+        }
+    }
+
+    static func route(granted: Bool, status: UNAuthorizationStatus, why: String?) -> Route {
+        if granted || status == .authorized || status == .provisional { return .native }
+        if status == .denied { return .off }
+        // No grant, no error, no recorded denial: the prompt was just declined.
+        return why.map { .refused($0) } ?? .off
+    }
+
+    static func describe(_ error: Error) -> String {
+        let e = error as NSError
+        return "\(e.domain) \(e.code): \(e.localizedDescription)"
+    }
+
+    private func settle(_ new: Route) {
+        guard new != route else { return }
+        switch new {
+        case .native: debug("notifications: UNUserNotificationCenter")
+        case .off: debug("notifications: off for GcloudBar in System Settings")
+        case .refused(let why):
+            debug("notifications: \(legacyUsable ? "NSUserNotificationCenter" : "osascript") (native refused: \(why))")
+        case .pending, .script: break
+        }
+        route = new
+        let waiting = held
+        held = []
+        waiting.forEach(deliver)
+    }
+
+    /// What the menu says while notifications can't arrive as they should.
+    var note: (text: String, opensSettings: Bool)? {
+        switch route {
+        case .off:
+            return ("⚠︎ Notifications are off for GcloudBar — open System Settings…", true)
+        case .refused where !legacyUsable:
+            return ("⚠︎ macOS refuses GcloudBar's notifications here: plain banners, no click to log in", false)
+        default:
+            return nil
+        }
+    }
+
+    /// System Settings → Notifications → GcloudBar.
+    static func openSystemSettings() {
+        let id = Bundle.main.bundleIdentifier ?? ""
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")
+        else { return }
+        debug("open \(url.absoluteString)")
+        if appEnv["GCLOUDBAR_OPEN_DRY_RUN"] != "1" { NSWorkspace.shared.open(url) }
     }
 
     func post(title: String, body: String, group: String = "gcloudbar", action: NoteAction? = nil) {
         debug("notify: \(title) — \(body)" + (action.map { " [click: \($0.rawValue)]" } ?? ""))
         lastAction = action
-        if appEnv["GCLOUDBAR_NO_BANNERS"] == "1" || declined { return }
-        let info: [AnyHashable: Any] = action.map { [NoteAction.key: $0.rawValue] } ?? [:]
-        if useNative {
+        guard banners else { return }
+        deliver((title, body, group, action))
+    }
+
+    private func deliver(_ n: (title: String, body: String, group: String, action: NoteAction?)) {
+        let (title, body, group) = (n.title, n.body, n.group)
+        let info: [AnyHashable: Any] = n.action.map { [NoteAction.key: $0.rawValue] } ?? [:]
+        switch route {
+        case .pending:
+            held.removeAll { $0.group == group }
+            held.append(n)
+            return
+        case .off:
+            return
+        case .native:
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
             content.userInfo = info
             UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: group, content: content, trigger: nil))
+                UNNotificationRequest(identifier: group, content: content, trigger: nil)
+            ) { error in
+                if let error { debug("error: notification not accepted: \(Self.describe(error))") }
+            }
             return
-        }
-        if Bundle.main.bundleIdentifier != nil {
+        case .refused where legacyUsable:
             LegacyNotifier.shared.post(title: title, body: body, group: group, info: info)
             return
+        case .refused, .script:
+            break
         }
-        // A bare binary (`swift run`) has no bundle for either center. Title and
-        // body travel as arguments, never inside the script text, so gcloud's error
-        // lines can't break (or inject into) the AppleScript; "--" keeps one that
-        // starts with "-" from being read as an osascript option.
+        // Title and body travel as arguments, never inside the script text, so
+        // gcloud's error lines can't break (or inject into) the AppleScript; "--"
+        // keeps one that starts with "-" from being read as an osascript option.
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-e", "on run argv",
@@ -466,9 +586,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
-/// The fallback when macOS refuses UNUserNotificationCenter. The
-/// deprecated NSUserNotificationCenter asks for no authorization (terminal-notifier
-/// relies on the same), and its banners still show as GcloudBar, with its icon.
+/// The fallback when macOS refuses UNUserNotificationCenter, up to macOS 26
+/// (`Notifier.legacyUsable`). The deprecated NSUserNotificationCenter asks for no
+/// authorization, and its banners still show as GcloudBar, with its icon.
 /// Its deprecation warnings are expected; Swift has no way to silence them here.
 final class LegacyNotifier: NSObject, NSUserNotificationCenterDelegate {
     static let shared = LegacyNotifier()
@@ -735,6 +855,8 @@ final class Monitor: ObservableObject {
     /// The last update check's outcome, for Settings.
     @Published var updateStatus: String?
     private var checkingUpdates = false
+    /// Why notifications don't arrive as they should, for the menu.
+    @Published var notificationNote: (text: String, opensSettings: Bool)?
 
     private var toolchain: Toolchain?
     private var locating = false
@@ -761,6 +883,11 @@ final class Monitor: ObservableObject {
     private var sigterm: DispatchSourceSignal?
 
     func start() {
+        Notifier.shared.onChange = { [weak self] _ in
+            let note = Notifier.shared.note
+            debug("menu note: \(note?.text ?? "none")")
+            self?.notificationNote = note
+        }
         Notifier.shared.requestAuthorization()
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) {
@@ -896,6 +1023,7 @@ final class Monitor: ObservableObject {
     private func tick() {
         now = Date()
         readInbox()
+        Notifier.shared.refresh()
         scanLogs()
         if let every = state.checkInterval, !probing, !loggingIn,
            lastCheck.map({ now.timeIntervalSince($0) >= every }) ?? true {
@@ -949,7 +1077,7 @@ final class Monitor: ObservableObject {
     }
 
     /// Test hook: GCLOUDBAR_TEST_INBOX names a file of menu actions (login, cancel,
-    /// check, settings; one per line), consumed on the next tick — a script can't
+    /// check, settings, notification settings; one per line), consumed on the next tick — a script can't
     /// click the menu.
     private func readInbox() {
         guard let path = appEnv["GCLOUDBAR_TEST_INBOX"],
@@ -963,6 +1091,7 @@ final class Monitor: ObservableObject {
             case "check": check()
             case "settings": SettingsWindow.shared.show(tab: "general")
             case "settings gcloud": SettingsWindow.shared.show(tab: "gcloud")
+            case "notification settings": Notifier.openSystemSettings()
             case "click": Notifier.shared.lastAction?.perform()
             case "unlock": cameBack()
             case "check updates": checkForUpdates()
@@ -1270,6 +1399,49 @@ func printStatus() {
     print("  expiry:      \(s.expiry.map(f.string) ?? "-")")
 }
 
+/// `GcloudBar --notifications`: what macOS has on record for this copy's
+/// notifications. Only reads the settings, so it never brings up the prompt.
+func printNotificationStatus() -> Int32 {
+    guard let id = Bundle.main.bundleIdentifier else {
+        print("No app bundle (a bare binary): notifications go through osascript.")
+        return 0
+    }
+    print("app:           \(Bundle.main.bundlePath) (\(id))")
+    let done = DispatchSemaphore(value: 0)
+    var code: Int32 = 1
+    UNUserNotificationCenter.current().getNotificationSettings { s in
+        func name(_ v: UNNotificationSetting) -> String {
+            switch v {
+            case .enabled: return "on"
+            case .disabled: return "off"
+            default: return "not supported"
+            }
+        }
+        let status: String
+        switch s.authorizationStatus {
+        case .authorized: status = "allowed"
+        case .provisional: status = "allowed (provisional: delivered quietly)"
+        case .denied: status = "off — System Settings → Notifications → GcloudBar → Allow notifications"
+        case .notDetermined: status = "not asked yet, or macOS refuses this copy (GcloudBar asks at launch)"
+        default: status = "unknown (\(s.authorizationStatus.rawValue))"
+        }
+        let style: String
+        switch s.alertStyle {
+        case .banner: style = "banners"
+        case .alert: style = "alerts"
+        default: style = "none (Notification Center only)"
+        }
+        print("notifications: \(status)")
+        print("  style:       \(style)")
+        print("  on screen:   \(name(s.alertSetting)) · Notification Center: \(name(s.notificationCenterSetting))"
+            + " · sound: \(name(s.soundSetting))")
+        code = s.authorizationStatus == .authorized || s.authorizationStatus == .provisional ? 0 : 1
+        done.signal()
+    }
+    if done.wait(timeout: .now() + 10) == .timedOut { print("notifications: macOS did not answer") }
+    return code
+}
+
 // MARK: - Menu
 
 @main
@@ -1295,6 +1467,8 @@ struct GcloudBarApp: App {
         case .status:
             printStatus()
             exit(0)
+        case .notifications:
+            exit(printNotificationStatus())
         case .compat(let sdk):
             exit(Compat.runCLI(sdk: sdk))
         case .openURL(let url):
@@ -1319,6 +1493,13 @@ struct GcloudBarApp: App {
             }
             Button("Check now") { monitor.check() }
             if let note = monitor.launchAtLoginNote { Text(note) }
+            if let note = monitor.notificationNote {
+                if note.opensSettings {
+                    Button(note.text) { Notifier.openSystemSettings() }
+                } else {
+                    Text(note.text)
+                }
+            }
             if let u = monitor.availableUpdate {
                 Button("GcloudBar \(u.version) is available…") { Updates.open(u.page) }
             }
