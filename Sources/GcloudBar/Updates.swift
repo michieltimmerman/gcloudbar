@@ -1,5 +1,6 @@
-// Checking for a newer GcloudBar: once a day (and from Settings), the latest
-// GitHub release is compared with this build's version. A newer one is announced
+// Checking for a newer GcloudBar: once a day (and from Settings; hourly after a
+// check that failed), the latest GitHub release is compared with this build's
+// version. A newer one is announced
 // once per version; clicking the notification (or the menu item) opens its release
 // page. Nothing is downloaded or installed. The request carries only a generic
 // User-Agent with the app's version.
@@ -7,6 +8,9 @@ import AppKit
 import Foundation
 
 let updateCheckEvery: TimeInterval = 24 * 3600 / timeScale
+/// A check that failed (the Mac was offline at login, say) is tried again after
+/// this, not a day later.
+let updateRetryEvery: TimeInterval = 3600 / timeScale
 
 struct Release: Equatable {
     let version: String
@@ -70,7 +74,8 @@ enum Updates {
         init(_ s: String) { errorDescription = s }
     }
 
-    /// Opens a release page; GCLOUDBAR_OPEN_DRY_RUN=1 only logs it (tests).
+    /// Opens a release page or System Settings; GCLOUDBAR_OPEN_DRY_RUN=1 only logs
+    /// it (tests).
     static func open(_ url: URL) {
         debug("opening \(url.absoluteString)")
         if appEnv["GCLOUDBAR_OPEN_DRY_RUN"] == "1" { return }

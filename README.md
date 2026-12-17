@@ -73,11 +73,21 @@ run fine when built locally.
 | `🔑 ~`     | past the estimate, but a check still got a token             |
 | `🔒`       | lapsed or revoked: needs a browser login                     |
 | `⏳`       | a login is open in your browser                              |
-| `🔑 ?`     | gcloud not found, or the last check failed (offline)         |
+| `🔑 ?`     | gcloud not found, or the last check failed (offline, or gcloud couldn't start) |
 
 The menu shows your account, the session status, what has been learned and the
 last check. Its items are **Log in now** (or **Cancel login**), **Check now**,
-**Settings…** (⌘,) and **Quit**.
+**Settings…** (⌘,) and **Quit**, plus **GcloudBar X is available…** when the
+update check found a newer release, and a warning line when the
+[compatibility check](#relying-on-gcloud-internals) found a problem. One line
+says when notifications can't arrive as they should (see
+[Notifications and logging in](#notifications-and-logging-in)):
+- **Notifications are off for GcloudBar — open System Settings…** while macOS
+  has them switched off;
+- **Notifications for GcloudBar aren't allowed yet — open System Settings…**
+  while macOS has no answer on record;
+- **macOS refuses GcloudBar's notifications here: plain banners, no click to log
+  in** where macOS 27 or newer refuses the native route.
 
 ## Settings
 
@@ -94,7 +104,8 @@ last check. Its items are **Log in now** (or **Cancel login**), **Check now**,
 - **Check for updates**, with **Check now**: once a day GcloudBar asks GitHub
   for the latest release. A newer version is announced once, in a notification
   and in the menu; clicking either opens its release page. Nothing is downloaded
-  or installed.
+  or installed. A check that failed (offline at login, say) is tried again after
+  an hour, not the next day.
 - **Launch at login.**
 
 **gcloud** tab:
@@ -107,7 +118,8 @@ last check. Its items are **Log in now** (or **Cancel login**), **Check now**,
 ### Command-line arguments
 
 Every setting can also be given on the command line for a single run. An
-argument wins over the Settings window, is shown there greyed out ("Set by …
+argument wins over the environment and the Settings window, is shown there
+greyed out ("Set by …
 for this run"), and is never saved:
 
 ```sh
@@ -128,10 +140,12 @@ open -a GcloudBar --args --warn-ahead 20 --check-every off --login-browser defau
 | `--gcloud PATH`, `--python PATH`, `--gcloud-config DIR` | the gcloud tab's overrides |
 
 Commands that print something and exit:
-- `--status`: what GcloudBar sees, offline;
-- `--notifications`: whether macOS lets this copy of GcloudBar notify you;
+- `--status`: what GcloudBar sees, offline (exit 1 when no gcloud is found);
+- `--notifications`: whether macOS lets this copy of GcloudBar notify you (exit
+  1 when it doesn't, or doesn't answer within 10 seconds; exit 0 for a bare
+  binary, which uses `osascript`);
 - `--compat [SDK_DIR]`: the compatibility check;
-- `--version` and `--help`.
+- `--version` and `--help` (or `-h`).
 
 ## How expiry is worked out
 
@@ -174,12 +188,38 @@ notification runs `gcloud auth login --force <account> --no-activate`:
 
 **Log in now** in the menu does the same as clicking a notification.
 
+A newer release and a compatibility problem are announced once per version.
+They count as announced only once they were posted: with notifications off, they
+come at the first check after they are on again.
+
 **No banners?** macOS asks once whether GcloudBar may notify you, in a banner
 that is easy to miss. While notifications are off for GcloudBar it posts
 nothing, and its menu shows **Notifications are off for GcloudBar — open System
 Settings…**, which takes you to the switch (**Allow notifications**). It notices
-the change within half a minute, without a restart.
+the change within half a minute, without a restart. A lapse or heads-up that is
+still due is then announced on the next tick.
 `GcloudBar --notifications` prints what macOS has on record.
+
+How a banner is delivered:
+
+- `UNUserNotificationCenter`, with the usual permission prompt, whenever macOS
+  allows it. That depends on where the app lives, not on how it's signed:
+  ad-hoc releases and local builds get it from a normal folder such as
+  Applications alike.
+  Anything due while the prompt is still up is held and delivered once you
+  answer, unless it was held over 5 minutes ("lapses in 5m" would no longer be
+  true). If macOS comes back with no answer on record, GcloudBar keeps holding
+  them, the menu shows **Notifications for GcloudBar aren't allowed yet — open
+  System Settings…**, and it reads the settings again every half minute.
+  Decline the prompt, or switch GcloudBar off in System Settings, and it posts
+  nothing.
+- Where macOS refuses that route (seen for an app under `/private/tmp`),
+  GcloudBar posts through the deprecated `NSUserNotificationCenter` up to
+  macOS 26, which asks for no permission and still shows the banner as
+  GcloudBar. macOS 27 denies that center to an app that has asked for
+  the new one, so from macOS 27 these banners go through `osascript`: plain, and
+  a click doesn't log you in. The menu says so; use **Log in now** instead.
+- A bare `swift run` binary has no app bundle for either, and uses `osascript`.
 
 **Lapse detection on use.** Every gcloud run writes a log under
 `<gcloud config dir>/logs/`, naming its command. GcloudBar watches that folder,
@@ -196,11 +236,22 @@ for them.
   itself and passes the URL to `open -b com.google.Chrome`. That avoids
   Python's AppleScript route, which would trigger a macOS Automation prompt.
 - A lapse that happens overnight is announced when you unlock in the morning.
-- A login nobody approves is stopped after 5 minutes.
-- No check runs while a login is open. Quitting GcloudBar stops an open login.
-- If checks keep failing for half an hour (offline, gcloud broken), you get one
-  notification saying why. If gcloud's Python disappears, for example after a
-  mise or pyenv upgrade, it finds another by itself.
+  After a wake, scheduled checks and the heads-up wait 10 seconds for the
+  network. A timer tick that comes late means the Mac slept, and gets the same
+  wait.
+- A login nobody approves is stopped after 5 minutes. A gcloud call that runs
+  past its time limit gets SIGTERM, and SIGKILL 2 seconds later if it is still
+  running.
+- No check runs while a login is open. Quitting GcloudBar ends every gcloud call
+  it has running, an open login included.
+- If checks keep failing (offline, gcloud broken), you get one notification
+  saying why, once at least three checks in a row and 15 minutes have passed
+  without an answer. A few failures right after a wake say nothing.
+- If gcloud's Python disappears, for example after a mise or pyenv upgrade, it
+  finds another by itself. If gcloud itself can't start (its folder is gone
+  after a mise or Homebrew upgrade), the check says so instead of "offline", and
+  GcloudBar looks for gcloud again, at most once a minute while it stays that
+  way.
 
 **Also renew Application Default Credentials** runs `gcloud auth application-default login` after the gcloud
 login. That is a second browser approval, because Application Default
@@ -275,8 +326,10 @@ gcloud itself is looked for in these places, unless you chose one in Settings:
 - Nix
 - mise and asdf installs
 
-If gcloud isn't found, the app looks again each time the Mac wakes or is
-unlocked.
+If gcloud isn't found, the app looks again every half minute. A gcloud that
+can't start is looked for again at most once a minute. A change to the gcloud,
+Python or config-folder override made while a search is running gets one more
+search right after it.
 
 ## Configuration
 
@@ -299,8 +352,13 @@ Environment only (development and tests):
 | Variable | Effect |
 |---|---|
 | `GCLOUDBAR_STATE` | state file location |
-| `GCLOUDBAR_DEBUG=1` | log decisions to stderr |
-| `GCLOUDBAR_TEST_NOTIFICATIONS=off\|refused\|native` | stand in for macOS's answer about notifications |
+| `GCLOUDBAR_DEBUG=1` | one line per event on stderr: `toolchain`, `python` (each candidate), `gcloud` (each call, then `-> exit`), `probe:`, `gcloud used:`, `usage:`, `login found in gcloud logs:`, `account changed to`, `tick:`, `compat:`, `update check`, `notify:` (what is posted), `notifications:` (the route, and what is held, dropped or not posted), `deliver:`, `menu note:`, `click:`, `opening`, `inbox:`, `settings window:`, `error:` |
+| `GCLOUDBAR_NO_BANNERS=1` | log each delivery as `deliver: <route>: <title>` (with `GCLOUDBAR_DEBUG`) instead of making it; macOS is not asked |
+| `GCLOUDBAR_TIME_SCALE=N` | run every interval N× faster (tests) |
+| `GCLOUDBAR_PROBE_SA` | run the check through this service account (`--impersonate-service-account`), for an agent testing the app |
+| `GCLOUDBAR_TEST_NOTIFICATIONS=off\|refused\|native\|pending\|unanswered` | tests: stand in for macOS's answer about notifications |
+| `GCLOUDBAR_TEST_INBOX=FILE` | tests: actions read from FILE each tick (`login`, `cancel`, `check`, `settings`, `settings gcloud`, `notification settings`, `click`, `unlock`, `check updates`, and `notifications <answer>`, which changes macOS's stand-in answer while the app runs) |
+| `GCLOUDBAR_UPDATE_URL`, `GCLOUDBAR_OPEN_DRY_RUN=1` | tests: the release feed to check (a `file://` JSON works), and only log pages and login URLs instead of opening them |
 | `GCLOUDBAR_BUNDLE_ID`, `CODESIGN_IDENTITY`, `VERSION`, `UNIVERSAL=1`, `SHARED=1` | build-time: bundle id, signing identity, version, universal binary; `SHARED=1` (dist, releases) refuses any identity but a Developer ID or ad-hoc |
 
 ## Development and tests
@@ -310,22 +368,31 @@ mise run app      # build into ~/Applications and (re)launch
 mise run test     # build, then tests/e2e.sh (a few minutes)
 mise run state    # what the app has learned
 mise run demo     # the app on demo data (fake gcloud, demo@example.com), for screenshots
+mise run dist     # dist/GcloudBar.zip: universal, ad-hoc unless CODESIGN_IDENTITY is set
+mise run icon     # regenerate packaging/GcloudBar.icns (only when the design changes)
 tests/real-smoke.sh [service-account]
 ```
 
 - **`tests/e2e.sh`** runs the real app binary, menu bar item and all, against
-  `tests/fake-gcloud` with every interval 120× faster. It covers:
+  `tests/fake-gcloud` with every interval 120× faster (some scenarios faster
+  still). It covers:
   - picking up terminal logins;
   - renewing and warning;
   - abandoned, cancelled and retried logins;
   - ADC renewal;
-  - offline and revoked states, including the notice when checks keep failing;
-  - Python discovery, and recovery when the Python disappears mid-run;
+  - offline and revoked states, including the notice when checks keep failing
+    (not for a few failures in a row, as after a wake);
+  - Python discovery, and recovery when the Python or gcloud itself disappears
+    mid-run;
   - account switching, no checks during a login, quitting stopping a login;
   - the Chrome hand-off and the Settings window;
-  - notifications switched off in System Settings;
+  - the update check, including the retry within the hour after a failure;
+  - the notification routes: switched off in System Settings (nothing posted,
+    the menu line, on again while running), no answer yet (held, then delivered
+    or dropped as stale), refused by macOS, and allowed;
   - the `--scopes` fallback and a reworded lapse error;
-  - command-line arguments, and the compatibility check (CLI and at launch);
+  - command-line arguments (`-h`, `--notifications`), and the compatibility
+    check (CLI, at launch and daily);
   - the agent impersonation guarantees above.
 
   It never touches your gcloud config.
@@ -341,9 +408,13 @@ Releases are cut from a clean, pushed `main`. Both tasks first run the build
 and the end-to-end suite.
 
 ```sh
-mise run release -- 1.2.0         # tag v1.2.0 and push it; GitHub Actions builds and publishes
-mise run release-local -- 1.2.0   # build here and publish with gh (no Actions)
+mise run release 1.2.0         # tag v1.2.0 and push it; GitHub Actions builds and publishes
+mise run release-local 1.2.0   # build here and publish with gh (no Actions)
 ```
+
+The scripts, `release-secrets.sh` included, use the remote whose URL contains
+github.com, whatever its name, or `REMOTE=<name>` (`release-secrets.sh` also
+takes `REPO=owner/name`).
 
 - **`release`** triggers `.github/workflows/release.yml`. On macOS runners it
   builds a universal app and attaches `GcloudBar.zip` and a SHA-256 checksum to
@@ -367,9 +438,10 @@ mise run release-local -- 1.2.0   # build here and publish with gh (no Actions)
 - **`release-local`** signs with a Developer ID from your keychain if you have
   one, and ad-hoc otherwise. It never uses an Apple Development certificate,
   because that would put your personal Apple ID in every download.
-- **CI:** `.github/workflows/ci.yml` builds and runs the end-to-end suite on
-  every push and pull request. Standard macOS runners are free for public
-  repositories.
+- **CI:** `.github/workflows/ci.yml` builds a universal app, runs its
+  `--version` and `--help`, its `--status` against `tests/fake-gcloud`, and the
+  end-to-end suite on every push and pull request to `main`. Standard
+  macOS runners are free for public repositories.
 
 ## Relying on gcloud internals
 
@@ -386,7 +458,8 @@ single point of failure, and a weekly check catches changes early:
 **The app checks your installed gcloud for all of these.** gcloud ships as Python
 source, so GcloudBar reads the few files these live in and reports which features
 each one serves. The check runs:
-- at launch, and whenever gcloud is found again;
+- at launch, whenever gcloud is found again, and daily, so an upgrade under a
+  running app is caught;
 - from **Settings → gcloud → Check now**;
 - as `GcloudBar --compat [SDK_DIR]` (`mise run compat` in the repo).
 

@@ -11,6 +11,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP_BIN="${APP_BIN:-$HOME/Applications/GcloudBar.app/Contents/MacOS/GcloudBar}"
+APP_ID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$(dirname "$APP_BIN")/../Info.plist" 2> /dev/null)
 REAL_CONFIG="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
 AGENT_SA="robot-agent@example-project.iam.gserviceaccount.com"
 ACCT="test@example.com"
@@ -84,6 +85,7 @@ plant_use() {
 }
 probes() { calls "print-access-token"; }
 probes_above() { test "$(probes)" -gt "$1"; }
+log_count_at_least() { test "$(grep -c -- "$1" "$T/app.log" 2> /dev/null)" -ge "$2"; }
 notes() { local n; n=$(grep -c -- "notify: $1" "$T/app.log" 2>/dev/null); echo "${n:-0}"; }
 notes_above() { test "$(notes "$1")" -gt "$2"; }
 
@@ -93,7 +95,7 @@ run_app() {
     exec env -i HOME="$HOME" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin \
         GCLOUDBAR_GCLOUD="${GCLOUD:-$HERE/fake-gcloud}" CLOUDSDK_PYTHON="${PY:-/usr/bin/true}" \
         CLOUDSDK_CONFIG="$T/cfg" CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="$AGENT_SA" \
-        GCLOUDBAR_STATE="$T/state.json" GCLOUDBAR_TIME_SCALE=120 \
+        GCLOUDBAR_STATE="$T/state.json" GCLOUDBAR_TIME_SCALE="${SCALE:-120}" \
         GCLOUDBAR_NO_BANNERS=1 GCLOUDBAR_DEBUG=1 GCLOUDBAR_TEST_INBOX="$T/inbox" FAKE_DIR="$T" \
         GCLOUDBAR_LOGIN_BROWSER="${LOGIN_BROWSER:-$PRESENT_BROWSER}" GCLOUDBAR_OPEN_DRY_RUN=1 \
         GCLOUDBAR_UPDATE_URL="${UPDATE_URL:-file://$T/no-such-release.json}" \
@@ -347,10 +349,15 @@ UPDATE_URL="file://$T/release.json" start
 eventually 5 "an older release" logged "update check: latest 0.0.1"
 expect "  … is not announced" not notified "is available"
 stop
-scenario "update check: no answer" '{}'
-start
+scenario "update check: no answer, tried again within the hour, not the next day" '{}'
+# 1200x: the hourly retry comes after 3 s.
+SCALE=1200 UPDATE_URL="file://$T/release.json" start
 eventually 5 "a failed check is logged" logged "update check failed"
 expect "  … quietly" not notified "is available"
+expect "  … and not counted as today's check" not state_has lastUpdateCheck
+printf '{"tag_name": "v0.0.1", "html_url": "https://example.invalid/r"}' > "$T/release.json"
+eventually 8 "the retry gets its answer" logged "update check: latest 0.0.1"
+expect "  … which is today's check" state_has lastUpdateCheck
 stop
 scenario "update check: switched off" '{"checkUpdates": false}'
 start
@@ -396,6 +403,23 @@ stop
 scenario "command line: --help and bad values" '{}'
 out=$("$APP_BIN" --help)
 expect "--help lists the settings" grep -q -- "--warn-ahead PERCENT" <<< "$out"
+# Killed after 5 s should it start the menu bar app instead of printing.
+"$APP_BIN" -h > "$T/h.out" 2>&1 &
+hp=$!
+(sleep 5; kill "$hp" 2> /dev/null) &
+wait "$hp" 2> /dev/null
+expect "-h is --help, not a Cocoa option to skip" grep -q "Usage: GcloudBar" "$T/h.out"
+# What macOS answers depends on this Mac, so the shape is checked, and that the
+# exit status goes with the answer; it reads the settings and never prompts.
+out=$("$APP_BIN" --notifications 2>&1)
+rc=$?
+expect "--notifications: what macOS has on record for this copy" grep -q "^app: .*($APP_ID)" <<< "$out"
+if grep -q "^notifications: allowed" <<< "$out"; then
+    expect "  … allowed: exit 0" test "$rc" -eq 0
+else
+    expect "  … not allowed, with macOS's answer: exit 1" \
+        bash -c "test $rc -eq 1 && grep -Eq '^notifications: (off|not asked yet|unknown)' <<< \"\$1\"" _ "$out"
+fi
 "$APP_BIN" --warn-ahead 90 > /dev/null 2>&1
 expect "a bad value is refused (exit 2)" test $? -eq 2
 "$APP_BIN" --no-such-flag > /dev/null 2>&1
@@ -463,6 +487,54 @@ expect "no login attempted" test "$(calls 'auth login')" -eq 0
 eventually 15 "says so once the checks keep failing" notified "GcloudBar can't check your gcloud login"
 stop
 
+scenario "a few failed checks in a row (a Mac just awake) are not announced; a lasting failure is" \
+    '{"checkEveryMinutes": 0, "checkOnUse": false}'
+echo fail > "$T/probe"
+start
+eventually 5 "the launch check fails" logged "probe: failed"
+echo check > "$T/inbox"
+eventually 3 "a second" log_count_at_least "probe: failed" 2
+echo check > "$T/inbox"
+eventually 3 "and a third, seconds apart" log_count_at_least "probe: failed" 3
+sleep 1
+expect "nothing is said yet" not notified "GcloudBar can't check your gcloud login"
+sleep 8
+echo check > "$T/inbox"
+eventually 3 "still failing a quarter of an hour on (7.5 s at 120x): said once" \
+    notified "GcloudBar can't check your gcloud login"
+echo check > "$T/inbox"
+sleep 2
+expect "  … once" test "$(notes "GcloudBar can't check your gcloud login")" -eq 1
+stop
+
+scenario "gcloud itself vanishes while running: not \"offline\", looked for again, found when back" '{}'
+cp "$HERE/fake-gcloud" "$T/gcloud"
+GCLOUD="$T/gcloud" start
+eventually 8 "first probe works" logged "probe: valid"
+# Still a file, so no other gcloud on this Mac is picked up, but nothing macOS can start.
+printf '#!/nonexistent/interpreter\n' > "$T/gcloud"
+echo check > "$T/inbox"
+eventually 8 "the check sees gcloud can't start" logged "probe: broken.*gcloud could not start: "
+eventually 10 "and looks for gcloud again" log_count_at_least "toolchain gcloud=" 2
+cp "$HERE/fake-gcloud" "$T/gcloud"
+sleep 1
+n=$(grep -c "probe: valid" "$T/app.log")
+echo check > "$T/inbox"
+valid_again() { test "$(grep -c "probe: valid" "$T/app.log")" -gt "$n"; }
+eventually 10 "once it is back the next check finds it" valid_again
+stop
+
+scenario "the gcloud in use is checked again daily: an upgrade under the running app is caught" \
+    '{"checkEveryMinutes": 0, "checkOnUse": false, "checkUpdates": false}'
+make_fake_sdk "$T/sdk"
+# 7200x: a day is 12 s.
+SCALE=7200 GCLOUD="$T/sdk/bin/gcloud" start
+eventually 8 "checked at launch" logged "compat: gcloud 9.9.9: all 13 checks pass"
+sed -i '' "/'--activate'/d" "$T/sdk/lib/surface/auth/login.py"
+eventually 20 "the next daily check sees the change" logged "compat: gcloud 9.9.9: 1 problem"
+eventually 3 "  … and notifies" notified "gcloud 9.9.9 changed something GcloudBar relies on"
+stop
+
 scenario "gcloud's Python vanishes while running (mise/pyenv upgrade)" '{}'
 printf '#!/bin/sh\n' > "$T/python3" && chmod +x "$T/python3"
 PY="$T/python3" start
@@ -511,7 +583,48 @@ expect "macOS's no is noticed" logged "notifications: off for GcloudBar in Syste
 expect "  … and shown in the menu" logged "menu note: .*Notifications are off for GcloudBar"
 echo "notification settings" > "$T/inbox"
 eventually 3 "the menu item opens GcloudBar's page in System Settings" \
-    logged "open x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+    logged "opening x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=$APP_ID"
+echo reauth > "$T/probe"
+echo check > "$T/inbox"
+eventually 5 "a lapse meanwhile is not posted through any route" \
+    logged 'notifications: not posted, they are off: "gcloud login lapsed"'
+echo "notifications native" > "$T/inbox"
+eventually 3 "switched on in System Settings while running: the menu line goes" logged "menu note: none"
+eventually 3 "  … and the lapse nobody saw is announced now" logged "deliver: UNUserNotificationCenter: gcloud login lapsed"
+stop
+
+scenario "macOS hasn't answered yet: notifications are held, then delivered or dropped as stale" '{}'
+echo reauth > "$T/probe"
+NOTIFICATIONS=pending start
+eventually 5 "the lapse is held" logged 'notifications: held "gcloud login lapsed"'
+expect "  … not delivered" not logged "deliver: "
+echo "notifications native" > "$T/inbox"
+eventually 3 "allowed: it is delivered" logged "deliver: UNUserNotificationCenter: gcloud login lapsed"
+stop
+scenario "  … held longer than 5 minutes (2.5 s at 120x)" '{}'
+echo reauth > "$T/probe"
+NOTIFICATIONS=unanswered start
+eventually 5 "no answer on record: held" logged 'notifications: held "gcloud login lapsed"'
+expect "  … and the menu says notifications aren't allowed yet" \
+    logged "menu note: .*Notifications for GcloudBar aren't allowed yet"
+sleep 3
+echo "notifications native" > "$T/inbox"
+eventually 3 "allowed after that: dropped" logged 'notifications: dropped "gcloud login lapsed"'
+expect "  … not delivered late" not logged "deliver: "
+stop
+
+scenario "notifications refused by macOS: another route" '{}'
+NOTIFICATIONS=refused start
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 27 ]; then
+    # macOS 27 denies the old center to a process that has used the new one.
+    eventually 5 "macOS 27 or newer: osascript" logged "notifications: osascript (native refused: test)"
+    expect "  … and the menu says its banners are plain" \
+        logged "menu note: .*macOS refuses GcloudBar's notifications here"
+else
+    eventually 5 "macOS 26 or older: NSUserNotificationCenter" \
+        logged "notifications: NSUserNotificationCenter (native refused: test)"
+    expect "  … with nothing to say in the menu" logged "menu note: none"
+fi
 stop
 
 scenario "notifications allowed: no note in the menu" '{}'

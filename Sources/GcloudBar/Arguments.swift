@@ -75,12 +75,15 @@ struct Arguments {
         Usage: GcloudBar [options]
                GcloudBar --status | --notifications | --compat [SDK_DIR] | --version | --help
 
-        Settings for this run (they win over the Settings window and are not saved):
+        Settings for this run (they win over the environment and the Settings window,
+        and are not saved):
         \(lines.joined(separator: "\n"))
 
         Commands:
-          --status            what GcloudBar sees: gcloud, Python, last login (offline)
+          --status            what GcloudBar sees: gcloud, Python, last login (offline;
+                              exit 1 when no gcloud is found)
           --notifications     whether macOS lets this copy of GcloudBar notify you
+                              (exit 1 when it doesn't)
           --compat [SDK_DIR]  check a gcloud install for what GcloudBar relies on
           --version           print the version
           --help              this text
@@ -99,7 +102,7 @@ struct Arguments {
         }
         while !rest.isEmpty {
             var arg = rest.removeFirst()
-            if arg.hasPrefix("-"), !arg.hasPrefix("--") {
+            if arg.hasPrefix("-"), !arg.hasPrefix("--"), arg != "-h" {
                 if let next = rest.first, !next.hasPrefix("-") { rest.removeFirst() }
                 continue
             }

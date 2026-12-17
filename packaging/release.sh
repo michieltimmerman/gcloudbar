@@ -6,14 +6,15 @@
 #   release.sh --local 1.2.0   build + test here, then publish this Mac's build
 #                              with `gh release create` (no Actions needed)
 #
+# Releases live on GitHub, so the remote whose URL contains github.com, whatever
+# it is called, is used to compare main, push the tag and address `gh` (so a
+# clone with more remotes, or none named origin, still works). REMOTE=<name>
+# overrides the detection.
+#
 # Releases are signed with a "Developer ID Application" identity when the
 # keychain has one (or CODESIGN_IDENTITY names one), otherwise ad-hoc — never
 # with an Apple Development certificate, whose signature carries the developer's
 # personal Apple ID into every download.
-#
-# Releases live on GitHub, so the remote whose URL contains github.com is used,
-# whatever it is called (a clone with more remotes, or none named origin, still
-# works). REMOTE=<name> picks one.
 set -euo pipefail
 
 LOCAL=0
@@ -35,6 +36,7 @@ git rev-parse --git-dir > /dev/null 2>&1 || die "not a git repository"
 branch=$(git rev-parse --abbrev-ref HEAD)
 [ "$branch" = main ] || die "on '$branch'; releases are cut from main"
 git rev-parse -q --verify "refs/tags/$TAG" > /dev/null && die "tag $TAG already exists"
+
 REMOTE="${REMOTE:-$(git remote -v | awk '$2 ~ /github\.com/ {print $1; exit}')}"
 [ -n "$REMOTE" ] || die "no GitHub remote (none has github.com in its URL); set REMOTE=<name>"
 REMOTE_URL=$(git remote get-url "$REMOTE" 2> /dev/null) || die "no such remote: $REMOTE"
@@ -45,6 +47,8 @@ git fetch -q "$REMOTE" main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$REMOTE/main")" ] \
     || die "main differs from $REMOTE/main; push or pull first"
 
+[ -x tests/e2e.sh ] || die "tests/e2e.sh is missing or not executable"
+
 echo "→ build and end-to-end tests"
 packaging/build.sh
 tests/e2e.sh
@@ -52,7 +56,7 @@ tests/e2e.sh
 if [ "$LOCAL" = 0 ]; then
     git tag -a "$TAG" -m "GcloudBar $VERSION"
     git push "$REMOTE" "$TAG"
-    echo "→ pushed $TAG; GitHub Actions builds and publishes the release:"
+    echo "→ pushed $TAG to $REMOTE; GitHub Actions builds and publishes the release:"
     echo "  https://github.com/$GH_REPO/actions/workflows/release.yml"
     exit 0
 fi
@@ -75,7 +79,7 @@ This build is not notarized. On first launch macOS will refuse to open it: open
 # Creating the release also creates the tag on GitHub; release.yml sees the
 # existing release and stands down instead of building a second copy.
 gh release create "$TAG" dist/GcloudBar.zip dist/GcloudBar.zip.sha256 \
-    --target "$(git rev-parse HEAD)" --title "GcloudBar $VERSION" \
+    --repo "$GH_REPO" --target "$(git rev-parse HEAD)" --title "GcloudBar $VERSION" \
     --notes "$notes" --generate-notes
 git fetch -q --tags "$REMOTE"
 echo "→ published $TAG"

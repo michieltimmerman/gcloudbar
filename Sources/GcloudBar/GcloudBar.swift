@@ -40,7 +40,7 @@ import UserNotifications
 
 let appEnv = ProcessInfo.processInfo.environment
 /// Test hook (tests/e2e.sh): GCLOUDBAR_TIME_SCALE=120 runs every interval 120x faster.
-let timeScale = max(1, Double(appEnv["GCLOUDBAR_TIME_SCALE"] ?? "") ?? 1)
+let timeScale = max(1, Double(appEnv["GCLOUDBAR_TIME_SCALE"] ?? "").flatMap { $0.isFinite ? $0 : nil } ?? 1)
 let tickEvery: TimeInterval = 30 / timeScale
 /// `gcloud auth login` waits on its localhost redirect with no timeout of its own.
 let loginTimeout: TimeInterval = 300 / timeScale
@@ -50,6 +50,14 @@ let useCheckGap: TimeInterval = 60 / timeScale
 /// While the login has lapsed, gcloud in use repeats the lapse notification at
 /// most this often.
 let remindEvery: TimeInterval = 10 * 60 / timeScale
+/// After a wake the network needs a moment: no check before this has passed.
+let wakeDelay: TimeInterval = 10 / timeScale
+/// Checks have to fail for this long (and three times) before the app says it
+/// can't check: a Mac that just woke fails a few in a row.
+let failNoticeAfter: TimeInterval = 15 * 60 / timeScale
+/// The gcloud in use is checked again for what the app relies on (Compat.swift)
+/// this often: an upgrade can replace it under a running app.
+let compatCheckEvery: TimeInterval = 24 * 3600 / timeScale
 let debugOn = appEnv["GCLOUDBAR_DEBUG"] == "1"
 
 func debug(_ msg: @autoclosure () -> String) {
@@ -92,14 +100,42 @@ struct Ran {
     var status: Int32 = -1
     var output = ""
     var timedOut = false
+    /// The tool never started (its file is gone, or isn't something macOS can
+    /// run); `output` says why.
+    var launchFailed = false
     var ok: Bool { status == 0 && !timedOut }
 }
 
 enum Capture { case stdout, stderr }
 
-/// Runs a tool to completion, capturing one stream; the other goes to /dev/null so
-/// no pipe can fill and stall the child. stdin is /dev/null so gcloud's copy-paste
-/// fallback flows fail fast instead of waiting forever.
+final class Locked<T> {
+    private let lock = NSLock()
+    private var stored: T
+    init(_ value: T) { stored = value }
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+    /// A read-modify-write under one lock.
+    func update(_ change: (inout T) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        change(&stored)
+    }
+}
+
+/// The tools running now, so quitting GcloudBar ends them too: an open login waits
+/// for the browser forever, and a probe can take a minute.
+let runningTools = Locked(Set<Process>())
+
+/// Ends every running tool (quit, SIGTERM).
+func terminateRunningTools() {
+    for proc in runningTools.value where proc.isRunning { proc.terminate() }
+}
+
+/// Runs a tool to completion, or kills it after `timeout` (SIGTERM, then SIGKILL),
+/// capturing one stream; the other goes to /dev/null so no pipe can fill and stall
+/// the child. stdin is /dev/null so gcloud's copy-paste fallback flows fail fast
+/// instead of waiting forever.
 func runTool(_ path: String, _ args: [String], env: [String: String], capture: Capture,
              timeout: TimeInterval, started: ((Process) -> Void)? = nil) -> Ran {
     let proc = Process()
@@ -110,18 +146,40 @@ func runTool(_ path: String, _ args: [String], env: [String: String], capture: C
     let pipe = Pipe()
     proc.standardOutput = capture == .stdout ? pipe : FileHandle.nullDevice
     proc.standardError = capture == .stderr ? pipe : FileHandle.nullDevice
-    do { try proc.run() } catch { return Ran(output: error.localizedDescription) }
+    let exited = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in exited.signal() }
+    do { try proc.run() } catch {
+        return Ran(output: error.localizedDescription, launchFailed: true)
+    }
+    runningTools.update { _ = $0.insert(proc) }
+    defer { runningTools.update { _ = $0.remove(proc) } }
     started?(proc)
-    let begun = Date()
-    let killer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
+
+    let data = Locked(Data())
+    let drained = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .utility).async {
+        data.value = pipe.fileHandleForReading.readDataToEndOfFile()
+        drained.signal()
+    }
+    let killed = Locked(false)
+    let killer = DispatchWorkItem {
+        guard proc.isRunning else { return }
+        killed.value = true
+        proc.terminate()
+        // A gcloud that ignores SIGTERM must not leave a check or a login open
+        // for good.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        }
+    }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    proc.waitUntilExit()
+    exited.wait()
     killer.cancel()
+    // A grandchild still holding the pipe open must not hang the caller.
+    _ = drained.wait(timeout: .now() + 2)
     return Ran(status: proc.terminationStatus,
-               output: String(decoding: data, as: UTF8.self),
-               timedOut: proc.terminationReason == .uncaughtSignal
-                   && Date().timeIntervalSince(begun) >= timeout * 0.95)
+               output: String(decoding: data.value, as: UTF8.self),
+               timedOut: killed.value)
 }
 
 struct Toolchain {
@@ -234,8 +292,9 @@ enum Probe {
     case reauth
     /// invalid_grant — revoked or otherwise dead, not a timing signal.
     case revoked
-    /// gcloud itself can't start — its Python vanished (a mise or pyenv upgrade) or
-    /// is unsupported. Says nothing about the session; the toolchain is looked up again.
+    /// gcloud itself can't start — it or its Python vanished (a mise, pyenv or
+    /// Homebrew upgrade), or the Python is unsupported. Says nothing about the
+    /// session; the toolchain is looked up again.
     case broken(String)
     /// Offline and the like — says nothing about the session.
     case failed(String)
@@ -275,6 +334,9 @@ enum Probe {
             r = tc.run(helper, extraEnv: noImpersonation)
         }
         if r.ok { return .valid }
+        // gcloud itself is gone (an upgrade removed that version's folder): not
+        // "offline". The toolchain is looked up again.
+        if r.launchFailed { return .broken("gcloud could not start: \(r.output)") }
         if reauthMarkers.contains(where: r.output.contains) { return .reauth }
         if r.output.contains("invalid_grant") { return .revoked }
         let line = r.output.split(separator: "\n")
@@ -357,22 +419,26 @@ struct LoginScanner {
 
 // MARK: - Notifications
 
-/// What clicking a notification does.
+/// What a click does: on a notification, or on the menu's line about notifications
+/// that can't arrive.
 enum NoteAction: String {
     /// Start `gcloud auth login` (opens the browser).
     case login
     case settings
     /// Open the newer release's page.
     case update
+    /// System Settings → Notifications → GcloudBar.
+    case notifications
 
     static let key = "gcloudbar-action"
 
     func perform() {
-        debug("notification clicked: \(rawValue)")
+        debug("click: \(rawValue)")
         switch self {
         case .login: Monitor.shared.login()
         case .settings: SettingsWindow.shared.show(tab: "general")
         case .update: Monitor.shared.availableUpdate.map { Updates.open($0.page) }
+        case .notifications: Notifier.systemSettings.map(Updates.open)
         }
     }
 
@@ -389,10 +455,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     enum Route: Equatable {
         /// macOS hasn't answered yet (its permission prompt may be showing).
         case pending
+        /// macOS answered the request with nothing on record: no yes, no no, no
+        /// refusal (a prompt that went unanswered). Held as while pending, and
+        /// the menu says so.
+        case unanswered
         case native
-        /// Off for GcloudBar in System Settings: the prompt was answered with no, or
-        /// went unanswered. Respected — nothing is posted through another route —
-        /// but the menu says so, as a silent GcloudBar defeats its purpose.
+        /// Off for GcloudBar in System Settings. Respected — nothing is posted
+        /// through another route — but the menu says so, as a silent GcloudBar
+        /// defeats its purpose.
         case off
         /// macOS refuses this copy the native route (seen for an app under
         /// /private/tmp, whatever its signature), with its reason.
@@ -401,27 +471,58 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case script
     }
 
+    private struct Note {
+        let title: String
+        let body: String
+        let group: String
+        let action: NoteAction?
+        let at = Date()
+    }
+
+    private enum Channel: String {
+        case native = "UNUserNotificationCenter"
+        case legacy = "NSUserNotificationCenter"
+        case script = "osascript"
+    }
+
     private(set) var route = Route.pending {
         didSet { if route != oldValue { onChange?(route) } }
     }
     /// Called on the main thread when the route changes (the menu's note).
     var onChange: ((Route) -> Void)?
     /// Posted before macOS answered; delivered once it has, the newest per group.
-    private var held: [(title: String, body: String, group: String, action: NoteAction?)] = []
+    private var held: [Note] = []
+    /// A held notification older than this is dropped instead: "lapses in 5m" is
+    /// no longer true by the time a prompt that sat unanswered gets its yes.
+    private static let heldLimit: TimeInterval = 300 / timeScale
     /// Test hook: the inbox's "click" performs the last notification's action.
     private(set) var lastAction: NoteAction?
 
+    /// Test hook: GCLOUDBAR_NO_BANNERS=1 logs each delivery instead of making it.
     private var banners: Bool { appEnv["GCLOUDBAR_NO_BANNERS"] != "1" }
-    /// Test hook: GCLOUDBAR_TEST_NOTIFICATIONS=off|refused|native stands in for
-    /// macOS's answer, which a test can't set.
-    private let forced: Route? = {
-        switch appEnv["GCLOUDBAR_TEST_NOTIFICATIONS"] {
+    /// Test hook: GCLOUDBAR_TEST_NOTIFICATIONS=off|refused|native|pending|unanswered
+    /// stands in for macOS's answer, which a test can't set; the inbox's
+    /// "notifications <answer>" changes it while running (`force`).
+    private var forced = Notifier.testRoute(appEnv["GCLOUDBAR_TEST_NOTIFICATIONS"])
+
+    private static func testRoute(_ name: String?) -> Route? {
+        switch name {
         case "off": return .off
         case "refused": return .refused("test")
         case "native": return .native
+        case "pending": return .pending
+        case "unanswered": return .unanswered
         default: return nil
         }
-    }()
+    }
+
+    /// Test hook: macOS's answer changes while the app runs (a switch flipped in
+    /// System Settings, a prompt answered).
+    func force(_ name: String) {
+        guard let new = Self.testRoute(name) else { return }
+        forced = new
+        settle(new)
+    }
 
     /// macOS 27 denies NSUserNotificationCenter to a process that has talked to
     /// UNUserNotificationCenter ("You can't mix modern clients with legacy
@@ -438,10 +539,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         guard Bundle.main.bundleIdentifier != nil else {
             debug("notifications: osascript (no app bundle)")
-            route = .script
+            settle(.script)
             return
         }
-        guard banners else { return }
+        guard banners else {
+            // Nothing is delivered, so there is nothing to ask macOS.
+            debug("notifications: logged, not delivered (GCLOUDBAR_NO_BANNERS)")
+            settle(.native, quiet: true)
+            return
+        }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
@@ -456,15 +562,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Ask again: System Settings may have been changed since (every tick).
+    /// Ask again: System Settings may have been changed since (every tick), also
+    /// while the request is still out or went unanswered.
     func refresh() {
-        guard banners, forced == nil, route != .pending, route != .script else { return }
+        guard banners, forced == nil, route != .script else { return }
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             let status = settings.authorizationStatus
             DispatchQueue.main.async {
-                switch (status, self.route) {
-                case (.authorized, _), (.provisional, _): self.settle(.native)
-                case (.denied, _): self.settle(.off)
+                switch status {
+                case .authorized, .provisional: self.settle(.native)
+                case .denied: self.settle(.off)
+                // Nothing on record: what the request made of it stands.
                 default: break
                 }
             }
@@ -474,8 +582,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static func route(granted: Bool, status: UNAuthorizationStatus, why: String?) -> Route {
         if granted || status == .authorized || status == .provisional { return .native }
         if status == .denied { return .off }
-        // No grant, no error, no recorded denial: the prompt was just declined.
-        return why.map { .refused($0) } ?? .off
+        // Nothing on record. With an error macOS refuses this copy; without one
+        // the prompt went unanswered.
+        return why.map { .refused($0) } ?? .unanswered
     }
 
     static func describe(_ error: Error) -> String {
@@ -483,19 +592,29 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         return "\(e.domain) \(e.code): \(e.localizedDescription)"
     }
 
-    private func settle(_ new: Route) {
+    private func settle(_ new: Route, quiet: Bool = false) {
         guard new != route else { return }
-        switch new {
-        case .native: debug("notifications: UNUserNotificationCenter")
-        case .off: debug("notifications: off for GcloudBar in System Settings")
-        case .refused(let why):
-            debug("notifications: \(legacyUsable ? "NSUserNotificationCenter" : "osascript") (native refused: \(why))")
-        case .pending, .script: break
+        if !quiet {
+            switch new {
+            case .native: debug("notifications: UNUserNotificationCenter")
+            case .off: debug("notifications: off for GcloudBar in System Settings")
+            case .unanswered: debug("notifications: macOS has no answer on record")
+            case .refused(let why):
+                debug("notifications: \(legacyUsable ? "NSUserNotificationCenter" : "osascript") (native refused: \(why))")
+            case .pending, .script: break
+            }
         }
         route = new
+        guard new != .pending, new != .unanswered else { return }
         let waiting = held
         held = []
-        waiting.forEach(deliver)
+        for n in waiting {
+            if Date().timeIntervalSince(n.at) <= Self.heldLimit {
+                deliver(n)
+            } else {
+                debug("notifications: dropped \"\(n.title)\", held too long to still be true")
+            }
+        }
     }
 
     /// What the menu says while notifications can't arrive as they should.
@@ -503,6 +622,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         switch route {
         case .off:
             return ("⚠︎ Notifications are off for GcloudBar — open System Settings…", true)
+        case .unanswered:
+            return ("⚠︎ Notifications for GcloudBar aren't allowed yet — open System Settings…", true)
         case .refused where !legacyUsable:
             return ("⚠︎ macOS refuses GcloudBar's notifications here: plain banners, no click to log in", false)
         default:
@@ -511,31 +632,44 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// System Settings → Notifications → GcloudBar.
-    static func openSystemSettings() {
-        let id = Bundle.main.bundleIdentifier ?? ""
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")
-        else { return }
-        debug("open \(url.absoluteString)")
-        if appEnv["GCLOUDBAR_OPEN_DRY_RUN"] != "1" { NSWorkspace.shared.open(url) }
+    static var systemSettings: URL? {
+        URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id="
+            + (Bundle.main.bundleIdentifier ?? ""))
     }
 
-    func post(title: String, body: String, group: String = "gcloudbar", action: NoteAction? = nil) {
+    /// One `group` per subject: a newer banner replaces the group's earlier one.
+    /// False when it was dropped because notifications are off, so a once-only
+    /// notice can be kept for when they are on again.
+    @discardableResult
+    func post(title: String, body: String, group: String = "gcloudbar", action: NoteAction? = nil) -> Bool {
         debug("notify: \(title) — \(body)" + (action.map { " [click: \($0.rawValue)]" } ?? ""))
         lastAction = action
-        guard banners else { return }
-        deliver((title, body, group, action))
+        return deliver(Note(title: title, body: body, group: group, action: action))
     }
 
-    private func deliver(_ n: (title: String, body: String, group: String, action: NoteAction?)) {
+    @discardableResult
+    private func deliver(_ n: Note) -> Bool {
         let (title, body, group) = (n.title, n.body, n.group)
-        let info: [AnyHashable: Any] = n.action.map { [NoteAction.key: $0.rawValue] } ?? [:]
+        let info: [String: Any] = n.action.map { [NoteAction.key: $0.rawValue] } ?? [:]
+        let channel: Channel
         switch route {
-        case .pending:
+        case .pending, .unanswered:
             held.removeAll { $0.group == group }
             held.append(n)
-            return
+            debug("notifications: held \"\(title)\" until macOS answers")
+            return true
         case .off:
-            return
+            debug("notifications: not posted, they are off: \"\(title)\"")
+            return false
+        case .native: channel = .native
+        case .refused where legacyUsable: channel = .legacy
+        case .refused, .script: channel = .script
+        }
+        guard banners else {
+            debug("deliver: \(channel.rawValue): \(title)")
+            return true
+        }
+        switch channel {
         case .native:
             let content = UNMutableNotificationContent()
             content.title = title
@@ -546,30 +680,29 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             ) { error in
                 if let error { debug("error: notification not accepted: \(Self.describe(error))") }
             }
-            return
-        case .refused where legacyUsable:
+        case .legacy:
             LegacyNotifier.shared.post(title: title, body: body, group: group, info: info)
-            return
-        case .refused, .script:
-            break
+        case .script:
+            // Title and body travel as arguments, never inside the script text, so
+            // gcloud's error lines can't break (or inject into) the AppleScript; "--"
+            // keeps one that starts with "-" from being read as an osascript option.
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", "on run argv",
+                              "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                              "-e", "end run", "--", title, body]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
         }
-        // Title and body travel as arguments, never inside the script text, so
-        // gcloud's error lines can't break (or inject into) the AppleScript; "--"
-        // keeps one that starts with "-" from being read as an osascript option.
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", "on run argv",
-                          "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
-                          "-e", "end run", "--", title, body]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
+        return true
     }
 
+    // LSUIElement apps are never "frontmost" in the usual sense; show banners anyway.
     func userNotificationCenter(_ center: UNUserNotificationCenter,
-                               willPresent notification: UNNotification,
-                               withCompletionHandler completion:
-                                   @escaping (UNNotificationPresentationOptions) -> Void) {
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completion:
+                                    @escaping (UNNotificationPresentationOptions) -> Void) {
         completion([.banner, .sound, .list])
     }
 
@@ -593,13 +726,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 final class LegacyNotifier: NSObject, NSUserNotificationCenterDelegate {
     static let shared = LegacyNotifier()
 
-    func post(title: String, body: String, group: String, info: [AnyHashable: Any]) {
+    func post(title: String, body: String, group: String, info: [String: Any]) {
         let center = NSUserNotificationCenter.default
         center.delegate = self
         let note = NSUserNotification()
         note.title = title
         note.informativeText = body
-        note.userInfo = info as? [String: Any]
+        note.userInfo = info
         // As with UNNotificationRequest's identifier, a newer notification
         // replaces the one still showing from the same group.
         note.identifier = group
@@ -860,10 +993,27 @@ final class Monitor: ObservableObject {
 
     private var toolchain: Toolchain?
     private var locating = false
+    /// Asked to locate while a search was running (Settings changed an override):
+    /// one more right after it, as the running one started before the change.
+    private var locateAgain = false
+    private var locatedOnce = false
+    /// When a gcloud that couldn't start last made the app look again.
+    private var lastBrokenLocate: Date?
+    private var checkingCompat = false
+    private var lastCompat: Date?
     private var scanner = LoginScanner()
     private var probing = false
-    /// Checks in a row that got no answer (offline, gcloud broken).
+    /// Checks in a row that got no answer (offline, gcloud broken), since when,
+    /// and whether that streak was announced.
     private var failedChecks = 0
+    private var failingSince: Date?
+    private var failureAnnounced = false
+    /// No scheduled check or heads-up before this (`wakeDelay` after a wake).
+    private var holdUntil = Date.distantPast
+    private var lastTick: Date?
+    /// A failed update check is tried again from this time (`updateRetryEvery`).
+    private var updateRetryAt: Date?
+    private var notificationsWereOff = false
     private var loginProc: Process?
     private var loginCancelled = false
     /// "Log in now" clicked while gcloud is still being located (vetting Pythons
@@ -883,10 +1033,18 @@ final class Monitor: ObservableObject {
     private var sigterm: DispatchSourceSignal?
 
     func start() {
-        Notifier.shared.onChange = { [weak self] _ in
+        Notifier.shared.onChange = { [weak self] route in
+            guard let self else { return }
             let note = Notifier.shared.note
             debug("menu note: \(note?.text ?? "none")")
-            self?.notificationNote = note
+            self.notificationNote = note
+            // What came due while notifications were off was never shown: the
+            // next tick says it now.
+            if self.notificationsWereOff, route != .off {
+                self.announcedLapse = nil
+                self.warnedSoonFor = nil
+            }
+            self.notificationsWereOff = route == .off
         }
         Notifier.shared.requestAuthorization()
         let ws = NSWorkspace.shared.notificationCenter
@@ -900,14 +1058,15 @@ final class Monitor: ObservableObject {
             forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main
         ) { [weak self] _ in self?.cameBack() }
 
-        // An open login must not outlive the app: gcloud waits for the browser forever.
+        // An open login must not outlive the app (gcloud waits for the browser
+        // forever), nor a probe or the search for a Python.
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.loginProc?.terminate() }
+        ) { _ in terminateRunningTools() }
         signal(SIGTERM, SIG_IGN)
         sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        sigterm?.setEventHandler { [weak self] in
-            self?.loginProc?.terminate()
+        sigterm?.setEventHandler {
+            terminateRunningTools()
             exit(0)
         }
         sigterm?.resume()
@@ -945,14 +1104,26 @@ final class Monitor: ObservableObject {
     /// Find gcloud and a Python it loads with, off the main thread, then check.
     /// Also run when Settings changes the gcloud, Python or config-folder override.
     func locate() {
-        guard !locating else { return }
+        guard !locating else {
+            locateAgain = true
+            return
+        }
         locating = true
         let remembered = state.python
         DispatchQueue.global(qos: .utility).async {
             let tc = Toolchain.resolve(remembered: remembered)
-            debug("toolchain gcloud=\(tc?.gcloud ?? "nil") python=\(tc?.python ?? "nil")")
             DispatchQueue.main.async {
                 self.locating = false
+                if self.locateAgain {
+                    self.locateAgain = false
+                    self.locate()
+                    return
+                }
+                // Not on every tick while there is still no gcloud.
+                if tc != nil || !self.toolchainMissing || !self.locatedOnce {
+                    debug("toolchain gcloud=\(tc?.gcloud ?? "nil") python=\(tc?.python ?? "nil")")
+                }
+                self.locatedOnce = true
                 self.toolchain = tc
                 self.toolchainMissing = tc == nil
                 self.gcloudPath = tc?.gcloud
@@ -969,27 +1140,34 @@ final class Monitor: ObservableObject {
     }
 
     /// Check the gcloud in use for what the app relies on (launch, re-detection,
-    /// Settings → Check now). One notification per gcloud version with a problem.
+    /// daily, Settings → Check now). One notification per gcloud version with a
+    /// problem.
     func checkCompat() {
         guard let gcloud = toolchain?.gcloud else {
             compat = nil
             return
         }
+        guard !checkingCompat else { return }
+        checkingCompat = true
+        lastCompat = Date()
         DispatchQueue.global(qos: .utility).async {
             let report = Compat.sdkRoot(gcloud: gcloud).map { Compat.check(sdk: $0) }
             DispatchQueue.main.async {
+                self.checkingCompat = false
                 self.compat = report
                 guard let report else {
                     debug("compat: \(gcloud) is not inside a Google Cloud SDK; not checked")
                     return
                 }
                 debug("compat: \(report.summary)")
+                // Remembered only once it was posted: with notifications off it
+                // is said when they are on again.
                 if let first = report.failures.first,
-                   self.state.compatNotified != report.version {
+                   self.state.compatNotified != report.version,
+                   Notifier.shared.post(title: "gcloud \(report.version) changed something GcloudBar relies on",
+                                        body: "\(first.serves): \(first.detail). See Settings → gcloud.",
+                                        group: "gcloudbar-compat") {
                     self.state.compatNotified = report.version
-                    Notifier.shared.post(title: "gcloud \(report.version) changed something GcloudBar relies on",
-                                         body: "\(first.serves): \(first.detail). See Settings → gcloud.",
-                                         group: "gcloudbar-compat")
                 }
             }
         }
@@ -1013,25 +1191,38 @@ final class Monitor: ObservableObject {
 
     /// Mac login, unlock or wake: a lapse that happened overnight is the usual case.
     private func cameBack() {
-        // Installed gcloud while the Mac slept, say.
-        if toolchainMissing { locate() }
+        // The network needs a moment after wake: the scheduled check waits too.
+        holdUntil = Date().addingTimeInterval(wakeDelay)
         guard state.checksOnUnlock else { return }
-        // The network needs a moment after wake.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10 / timeScale) { self.check() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + wakeDelay) { self.check() }
     }
 
     private func tick() {
-        now = Date()
+        let t = Date()
+        // A late tick means the Mac slept; the timer can fire before the wake
+        // notification arrives, so it gets the same wait.
+        if let last = lastTick, t.timeIntervalSince(last) > tickEvery * 3 {
+            debug("tick: \(hms(t.timeIntervalSince(last))) late, checks wait for the network")
+            holdUntil = t.addingTimeInterval(wakeDelay)
+        }
+        lastTick = t
+        now = t
         readInbox()
         Notifier.shared.refresh()
+        // gcloud installed, or put back by an upgrade, while the app runs.
+        if toolchainMissing, !locating { locate() }
         scanLogs()
-        if let every = state.checkInterval, !probing, !loggingIn,
+        let held = now < holdUntil
+        if !held, let every = state.checkInterval, !probing, !loggingIn,
            lastCheck.map({ now.timeIntervalSince($0) >= every }) ?? true {
             check()
         }
-        // The heads-up runs on the clock, so it comes without any check.
-        notifyIfDue()
-        if state.checksUpdates, state.lastUpdateCheck.map({ now.timeIntervalSince($0) >= updateCheckEvery }) ?? true {
+        // The heads-up runs on the clock, so it comes without any check — but not
+        // ahead of a check under way, whose answer may be that it already lapsed.
+        if !held, !probing { notifyIfDue() }
+        if lastCompat.map({ now.timeIntervalSince($0) >= compatCheckEvery }) ?? false { checkCompat() }
+        if state.checksUpdates, updateRetryAt.map({ now >= $0 }) ?? true,
+           state.lastUpdateCheck.map({ now.timeIntervalSince($0) >= updateCheckEvery }) ?? true {
             checkForUpdates()
         }
     }
@@ -1043,12 +1234,12 @@ final class Monitor: ObservableObject {
         return Release(version: v, page: page)
     }
 
-    /// Daily, and from Settings → Check now. A new version is announced once.
+    /// Daily, and from Settings → Check now; a check that failed (offline at
+    /// login, say) is tried again after `updateRetryEvery`. A new version is
+    /// announced once.
     func checkForUpdates() {
         guard !checkingUpdates else { return }
         checkingUpdates = true
-        // Stamped up front: a failing check waits for the next day too.
-        state.lastUpdateCheck = Date()
         updateStatus = "Checking…"
         Updates.fetchLatest { [weak self] result in
             guard let self else { return }
@@ -1057,8 +1248,11 @@ final class Monitor: ObservableObject {
             case .failure(let e):
                 debug("update check failed: \(e.localizedDescription)")
                 self.updateStatus = "Check failed: \(e.localizedDescription)"
+                self.updateRetryAt = Date().addingTimeInterval(updateRetryEvery)
             case .success(let r):
                 debug("update check: latest \(r.version), running \(Updates.currentVersion)")
+                self.updateRetryAt = nil
+                self.state.lastUpdateCheck = Date()
                 self.state.latestVersion = r.version
                 self.state.latestPage = r.page.absoluteString
                 guard let u = self.availableUpdate else {
@@ -1066,19 +1260,21 @@ final class Monitor: ObservableObject {
                     return
                 }
                 self.updateStatus = "GcloudBar \(u.version) is available"
-                if self.state.updateNotified != u.version {
+                // Remembered only once it was posted (see checkCompat).
+                if self.state.updateNotified != u.version,
+                   Notifier.shared.post(title: "GcloudBar \(u.version) is available",
+                                        body: "You have \(Updates.currentVersion). Click to open the release page.",
+                                        group: "gcloudbar-update", action: .update) {
                     self.state.updateNotified = u.version
-                    Notifier.shared.post(title: "GcloudBar \(u.version) is available",
-                                         body: "You have \(Updates.currentVersion). Click to open the release page.",
-                                         group: "gcloudbar-update", action: .update)
                 }
             }
         }
     }
 
-    /// Test hook: GCLOUDBAR_TEST_INBOX names a file of menu actions (login, cancel,
-    /// check, settings, notification settings; one per line), consumed on the next tick — a script can't
-    /// click the menu.
+    /// Test hook: GCLOUDBAR_TEST_INBOX names a file of actions (login, cancel,
+    /// check, settings, settings gcloud, notification settings, notifications
+    /// <answer>, click, unlock, check updates; one per line), consumed on the next
+    /// tick — a script can't click the menu or flip a switch in System Settings.
     private func readInbox() {
         guard let path = appEnv["GCLOUDBAR_TEST_INBOX"],
               let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
@@ -1091,10 +1287,12 @@ final class Monitor: ObservableObject {
             case "check": check()
             case "settings": SettingsWindow.shared.show(tab: "general")
             case "settings gcloud": SettingsWindow.shared.show(tab: "gcloud")
-            case "notification settings": Notifier.openSystemSettings()
+            case "notification settings": NoteAction.notifications.perform()
             case "click": Notifier.shared.lastAction?.perform()
             case "unlock": cameBack()
             case "check updates": checkForUpdates()
+            case let a where a.hasPrefix("notifications "):
+                Notifier.shared.force(String(a.dropFirst("notifications ".count)))
             default: break
             }
         }
@@ -1153,8 +1351,15 @@ final class Monitor: ObservableObject {
         }
         scanLogs()
         debug("probe: \(result)")
-        if case .failed = result { failedChecks += 1 } else if case .broken = result { failedChecks += 1 }
-        else { failedChecks = 0 }
+        switch result {
+        case .failed, .broken:
+            failedChecks += 1
+            if failingSince == nil { failingSince = at }
+        default:
+            failedChecks = 0
+            failingSince = nil
+            failureAnnounced = false
+        }
         switch result {
         case .valid:
             if let lapsed = lapsedAt, state.lastLogin.map({ $0 < lapsed }) ?? true {
@@ -1175,14 +1380,22 @@ final class Monitor: ObservableObject {
             health = .revoked
         case .broken(let why):
             health = .failed(why)
-            // Its Python went away (a mise or pyenv upgrade, say): look again.
+            // It or its Python went away (a mise or pyenv upgrade, say): look
+            // again — once per while, as the search ends with a check that may
+            // find the same.
             state.python = nil
-            locate()
+            if lastBrokenLocate.map({ at.timeIntervalSince($0) >= useCheckGap }) ?? true {
+                lastBrokenLocate = at
+                locate()
+            }
         case .failed(let why):
             health = .failed(why)
         }
-        // Said once per streak: half an hour without an answer while it matters.
-        if failedChecks == 3, case .failed(let why) = health {
+        // Said once per streak, after three checks and `failNoticeAfter` without
+        // an answer: a Mac that just woke fails a few in a row.
+        if !failureAnnounced, failedChecks >= 3, case .failed(let why) = health,
+           let since = failingSince, at.timeIntervalSince(since) >= failNoticeAfter {
+            failureAnnounced = true
             Notifier.shared.post(title: "GcloudBar can't check your gcloud login",
                                  body: why, group: "gcloudbar-failing")
         }
@@ -1378,7 +1591,8 @@ final class Monitor: ObservableObject {
 
 /// `GcloudBar --status`: what the app would see, without contacting Google (the
 /// only gcloud it runs is the local `config get account` that vets each Python).
-func printStatus() {
+/// Non-zero when no gcloud is found.
+func printStatus() -> Int32 {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd HH:mm:ss"
     let tc = Toolchain.resolve(remembered: State.load().python)
@@ -1397,6 +1611,7 @@ func printStatus() {
     print("  lastLogin:   \(s.lastLogin.map(f.string) ?? "-")")
     print("  length:      \(hms(s.sessionLength)) (setting \(Int(s.sessionHours))h, worked at \(hms(s.longestValid)), lapsed by \(s.shortestExpired.map(hms) ?? "-"))")
     print("  expiry:      \(s.expiry.map(f.string) ?? "-")")
+    return tc == nil ? 1 : 0
 }
 
 /// `GcloudBar --notifications`: what macOS has on record for this copy's
@@ -1465,8 +1680,7 @@ struct GcloudBarApp: App {
             print(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")
             exit(0)
         case .status:
-            printStatus()
-            exit(0)
+            exit(printStatus())
         case .notifications:
             exit(printNotificationStatus())
         case .compat(let sdk):
@@ -1495,7 +1709,7 @@ struct GcloudBarApp: App {
             if let note = monitor.launchAtLoginNote { Text(note) }
             if let note = monitor.notificationNote {
                 if note.opensSettings {
-                    Button(note.text) { Notifier.openSystemSettings() }
+                    Button(note.text) { NoteAction.notifications.perform() }
                 } else {
                     Text(note.text)
                 }

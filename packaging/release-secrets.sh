@@ -8,9 +8,21 @@
 #     Security → App-Specific Passwords).
 # Every value is read here and piped straight into `gh secret set`; nothing is
 # written to disk or echoed.
+#
+# The target is the remote whose URL contains github.com, whatever it is called,
+# so a clone with more remotes still sets the secrets on the right repo.
+# Override with REPO=owner/name (or REMOTE=<remote name>).
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
-REPO="${REPO:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
+if [ -z "${REPO:-}" ]; then
+  REMOTE="${REMOTE:-$(git remote -v | awk '$2 ~ /github\.com/ {print $1; exit}')}"
+  [ -n "$REMOTE" ] || { echo "no GitHub remote found; set REPO=owner/name" >&2; exit 1; }
+  url=$(git remote get-url "$REMOTE") || exit 1
+  [[ "$url" == *github.com* ]] || { echo "remote '$REMOTE' is not a GitHub remote ($url)" >&2; exit 1; }
+  REPO=$(sed -E 's#^.*github\.com[:/]+##; s#/$##; s#\.git$##' <<< "$url")
+fi
+[[ "$REPO" =~ ^[^/]+/[^/]+$ ]] || { echo "expected REPO=owner/name, got '$REPO'" >&2; exit 1; }
 put() { gh secret set "$1" --repo "$REPO" > /dev/null && echo "  set $1"; }
 
 echo "Secrets for $REPO"
